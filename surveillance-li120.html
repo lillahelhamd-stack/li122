@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Surveillance LI-120</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111; color: #ddd; font: 16px system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 8px 12px 24px; }
+  #wrap { position: relative; background: #000; touch-action: manipulation; }
+  video { display: block; width: 100%; height: auto; }
+  #box { position: absolute; border: 3px solid #ff0; pointer-events: none; }
+  #value { font-size: 56px; font-weight: 700; text-align: center; color: #3f3; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+  #value.alarm { color: #f33; }
+  #status { text-align: center; min-height: 3em; margin: 4px 0 8px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  .row label { min-width: 70px; }
+  .row input[type=range] { flex: 1; }
+  input[type=number] { width: 100px; font-size: 18px; padding: 6px; background: #222; color: #fff; border: 1px solid #555; }
+  button { font-size: 18px; padding: 12px 16px; border: 0; border-radius: 6px; background: #2a6; color: #fff; flex: 1; }
+  button.stop { background: #a33; }
+  button.silence { background: #c80; width: 100%; margin-top: 8px; }
+  button:disabled { opacity: .5; }
+  [hidden] { display: none !important; }
+  small { color: #999; }
+</style>
+</head>
+<body>
+<main>
+  <div id="wrap">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="box"></div>
+  </div>
+  <p id="value">--</p>
+  <p id="status">Appuyez sur « Ouvrir la caméra ».</p>
+
+  <div class="row"><button id="camBtn">Ouvrir la caméra</button></div>
+  <div class="row"><small>Touchez l'image pour placer le cadre jaune sur le chiffre.</small></div>
+  <div class="row"><label for="bw">Largeur</label><input id="bw" type="range" min="5" max="90" value="40"></div>
+  <div class="row"><label for="bh">Hauteur</label><input id="bh" type="range" min="3" max="50" value="12"></div>
+  <div class="row"><label for="zoom">Zoom</label><input id="zoom" type="range" min="1" max="1" step="0.1" value="1" disabled></div>
+  <div class="row">
+    <label for="thr">Seuil</label>
+    <input id="thr" type="number" inputmode="decimal" value="700" step="any">
+    <button id="startBtn" disabled>Démarrer</button>
+  </div>
+  <button id="silenceBtn" class="silence" hidden>Couper l'alarme</button>
+  <p><small>Gardez cet onglet ouvert et l'écran allumé. Réglez le volume du téléphone au maximum. Ne remplace pas l'alarme du système de conduite.</small></p>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const INTERVAL = 1500, CONFIRMATIONS = 2, MAX_JUMP = 100, FAILS_WARNING = 6;
+
+let stream = null, track = null, worker = null, running = false, timer = null;
+let box = { cx: 0.5, cy: 0.5, w: 0.4, h: 0.12 };
+let threshold = 700, lastValue = null, above = 0, fails = 0, acked = false;
+let audioCtx = null, alarmTimer = null, wakeLock = null;
+
+try { const s = JSON.parse(localStorage.getItem('li120')); if (s) { box = s.box; $('thr').value = s.thr; } } catch (e) {}
+function save() { try { localStorage.setItem('li120', JSON.stringify({ box, thr: $('thr').value })); } catch (e) {} }
+
+function drawBox() {
+  const b = $('box').style;
+  b.left = ((box.cx - box.w / 2) * 100) + '%';
+  b.top = ((box.cy - box.h / 2) * 100) + '%';
+  b.width = (box.w * 100) + '%';
+  b.height = (box.h * 100) + '%';
+  $('bw').value = box.w * 100;
+  $('bh').value = box.h * 100;
+}
+drawBox();
+
+$('wrap').addEventListener('click', e => {
+  const r = $('wrap').getBoundingClientRect();
+  box.cx = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  box.cy = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+  drawBox(); save();
+});
+$('bw').addEventListener('input', e => { box.w = e.target.value / 100; drawBox(); save(); });
+$('bh').addEventListener('input', e => { box.h = e.target.value / 100; drawBox(); save(); });
+
+function setStatus(t) { $('status').textContent = t; }
+
+$('camBtn').addEventListener('click', async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } }, audio: false
+    });
+    $('video').srcObject = stream;
+    track = stream.getVideoTracks()[0];
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    if (caps.zoom) {
+      const z = $('zoom');
+      z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
+      z.value = caps.zoom.min; z.disabled = false;
+    }
+    $('camBtn').hidden = true;
+    $('startBtn').disabled = false;
+    setStatus('Placez le cadre sur le chiffre, puis appuyez sur Démarrer.');
+  } catch (e) {
+    setStatus('Caméra impossible : ' + e.message + ' (page en HTTPS et autorisation caméra nécessaires).');
+  }
+});
+$('zoom').addEventListener('input', e => {
+  if (track) track.applyConstraints({ advanced: [{ zoom: Number(e.target.value) }] }).catch(() => {});
+});
+
+async function getWorker() {
+  if (worker) return worker;
+  setStatus('Chargement du moteur de lecture (Internet nécessaire la 1re fois)...');
+  worker = await Tesseract.createWorker('eng');
+  await worker.setParameters({
+    tessedit_char_whitelist: '0123456789.',
+    tessedit_pageseg_mode: Tesseract.PSM.SINGLE_LINE
+  });
+  return worker;
+}
+
+function otsu(hist, total) {
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0, wB = 0, best = 0, thr = 128;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue;
+    const wF = total - wB; if (!wF) break;
+    sumB += i * hist[i];
+    const d = sumB / wB - (sum - sumB) / wF;
+    const v = wB * wF * d * d;
+    if (v > best) { best = v; thr = i; }
+  }
+  return thr;
+}
+
+function cropCanvas() {
+  const v = $('video'), vw = v.videoWidth, vh = v.videoHeight;
+  if (!vw) return null;
+  let sw = Math.max(8, box.w * vw), sh = Math.max(8, box.h * vh);
+  let sx = Math.min(vw - sw, Math.max(0, box.cx * vw - sw / 2));
+  let sy = Math.min(vh - sh, Math.max(0, box.cy * vh - sh / 2));
+  const scale = Math.max(1, Math.min(4, 160 / sh));
+  const c = document.createElement('canvas');
+  c.width = Math.round(sw * scale); c.height = Math.round(sh * scale);
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  const img = ctx.getImageData(0, 0, c.width, c.height), d = img.data;
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 4) hist[d[i + 1]]++;   // canal vert (chiffres verts)
+  const t = otsu(hist, c.width * c.height);
+  let dark = 0;
+  for (let i = 0; i < d.length; i += 4) if (d[i + 1] <= t) dark++;
+  const invert = dark > (c.width * c.height) / 2;            // fond sombre majoritaire -> inverser
+  for (let i = 0; i < d.length; i += 4) {
+    const on = d[i + 1] > t;
+    const val = (on !== invert) ? 0 : 255;                   // texte noir sur fond blanc
+    d[i] = d[i + 1] = d[i + 2] = val; d[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  // marge blanche
+  const out = document.createElement('canvas');
+  out.width = c.width + 40; out.height = c.height + 40;
+  const o = out.getContext('2d');
+  o.fillStyle = '#fff'; o.fillRect(0, 0, out.width, out.height);
+  o.drawImage(c, 20, 20);
+  return out;
+}
+
+async function readValue() {
+  const c = cropCanvas();
+  if (!c) return null;
+  const w = await getWorker();
+  const { data } = await w.recognize(c);
+  const m = data.text.match(/\d+(?:\.\d+)?/);
+  return m ? parseFloat(m[0]) : null;
+}
+
+function now() { return new Date().toLocaleTimeString('fr-FR'); }
+
+function onFail() {
+  fails++;
+  if (fails >= FAILS_WARNING) {
+    setStatus('LECTURE IMPOSSIBLE : vérifiez l\'écran à la main !');
+    startAlarm();
+  } else setStatus('Lecture impossible (' + fails + ')...');
+}
+
+function onValue(v) {
+  if (v === null) return onFail();
+  if (lastValue !== null && Math.abs(v - lastValue) > MAX_JUMP) {
+    onFail();
+    if (fails >= 3) lastValue = null;
+    return;
+  }
+  fails = 0; lastValue = v;
+  $('value').textContent = v;
+  if (v > threshold) {
+    above++;
+    $('value').classList.add('alarm');
+    if (above >= CONFIRMATIONS && !acked) {
+      startAlarm();
+      setStatus(now() + '  ALARME : ' + v + ' > ' + threshold);
+    }
+  } else {
+    above = 0; acked = false; stopAlarm();
+    $('value').classList.remove('alarm');
+    setStatus(now() + '  Valeur normale');
+  }
+}
+
+async function tick() {
+  if (!running) return;
+  try { onValue(await readValue()); } catch (e) { onFail(); }
+  if (running) timer = setTimeout(tick, INTERVAL);
+}
+
+function beep() {
+  try {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'square'; o.frequency.value = 1000; g.gain.value = 0.6;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.5);
+  } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate([500, 300]);
+}
+function startAlarm() {
+  $('silenceBtn').hidden = false;
+  if (alarmTimer || !audioCtx) return;
+  audioCtx.resume && audioCtx.resume();
+  beep();
+  alarmTimer = setInterval(beep, 1000);
+}
+function stopAlarm() {
+  if (alarmTimer) { clearInterval(alarmTimer); alarmTimer = null; }
+  if (navigator.vibrate) navigator.vibrate(0);
+  $('silenceBtn').hidden = true;
+}
+$('silenceBtn').addEventListener('click', () => {
+  acked = true; stopAlarm();
+  setStatus('Alarme coupée. Elle ne reprendra qu\'après un retour sous le seuil.');
+});
+
+async function keepAwake() {
+  try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (running && document.visibilityState === 'visible') keepAwake(); });
+
+$('startBtn').addEventListener('click', async () => {
+  if (running) {
+    running = false; clearTimeout(timer); stopAlarm();
+    $('startBtn').textContent = 'Démarrer'; $('startBtn').classList.remove('stop');
+    $('thr').disabled = false;
+    setStatus('Surveillance arrêtée.');
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    return;
+  }
+  const t = parseFloat(String($('thr').value).replace(',', '.'));
+  if (isNaN(t)) { setStatus('Seuil invalide.'); return; }
+  threshold = t; save();
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();   // doit naître d'un clic
+  audioCtx.resume && audioCtx.resume();
+  lastValue = null; above = 0; fails = 0; acked = false;
+  running = true;
+  $('startBtn').textContent = 'Arrêter'; $('startBtn').classList.add('stop');
+  $('thr').disabled = true;
+  keepAwake();
+  try { await getWorker(); } catch (e) {
+    running = false; setStatus('Moteur de lecture non chargé : vérifiez la connexion Internet.');
+    $('startBtn').textContent = 'Démarrer'; $('startBtn').classList.remove('stop'); $('thr').disabled = false;
+    return;
+  }
+  setStatus('Surveillance en cours (seuil ' + threshold + ')');
+  tick();
+});
+</script>
+</body>
+</html>
